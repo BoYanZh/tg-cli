@@ -468,7 +468,7 @@ class TestExport:
 
         monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
         out_file = str(tmp_path / "export.txt")
-        result = runner.invoke(cli, ["export", "TestGroup", "-o", out_file])
+        result = runner.invoke(cli, ["export", "TestGroup", "--offline", "-o", out_file])
         assert result.exit_code == 0
         assert "Exported" in result.output
 
@@ -481,7 +481,9 @@ class TestExport:
 
         monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
         out_file = str(tmp_path / "export.json")
-        result = runner.invoke(cli, ["export", "TestGroup", "-f", "json", "-o", out_file])
+        result = runner.invoke(
+            cli, ["export", "TestGroup", "--offline", "-f", "json", "-o", out_file]
+        )
         assert result.exit_code == 0
 
         data = json.loads(Path(out_file).read_text())
@@ -493,7 +495,7 @@ class TestExport:
         import tg_cli.db as db_mod
 
         monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
-        result = runner.invoke(cli, ["export", "NonexistentGroup"])
+        result = runner.invoke(cli, ["export", "NonexistentGroup", "--offline"])
         assert result.exit_code == 0
         assert "not found" in result.output
 
@@ -503,12 +505,86 @@ class TestExport:
 
         monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
         out_file = str(tmp_path / "export.yaml")
-        result = runner.invoke(cli, ["export", "TestGroup", "-f", "yaml", "-o", out_file])
+        result = runner.invoke(
+            cli, ["export", "TestGroup", "--offline", "-f", "yaml", "-o", out_file]
+        )
         assert result.exit_code == 0
 
         data = yaml.safe_load(Path(out_file).read_text())
         assert isinstance(data, list)
         assert data[0]["chat_name"] == "TestGroup"
+
+    def test_export_auto_syncs_by_at_username(self, runner, tmp_path, monkeypatch):
+        import tg_cli.cli.data as data_mod
+        import tg_cli.db as db_mod
+
+        db_path = tmp_path / "test.db"
+        MessageDB(db_path=db_path).close()
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
+
+        async def fake_sync_and_resolve(chat, *, limit, on_progress=None):
+            assert chat == "@BoYanZh"
+            assert limit == 50
+            with MessageDB(db_path=db_path) as db:
+                db.upsert_chat(
+                    chat_id=878452757,
+                    chat_name="BoYan Zh",
+                    username="BoYanZh",
+                    chat_type="user",
+                )
+                db.insert_message(
+                    chat_id=878452757,
+                    chat_name="BoYan Zh",
+                    msg_id=1,
+                    sender_id=878452757,
+                    sender_name="BoYan Zh",
+                    content="[photo]",
+                    timestamp=datetime.now(timezone.utc),
+                )
+            return 878452757, 1
+
+        monkeypatch.setattr(data_mod, "sync_chat_and_resolve", fake_sync_and_resolve)
+        result = runner.invoke(cli, ["export", "@BoYanZh", "-n", "50", "-f", "json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data[0]["content"] == "[photo]"
+        assert data[0]["chat_name"] == "BoYan Zh"
+
+    def test_export_falls_back_to_cache_when_sync_fails(self, runner, populated_db, monkeypatch):
+        db, db_path = populated_db
+        import tg_cli.cli.data as data_mod
+        import tg_cli.db as db_mod
+
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
+
+        async def boom(chat, *, limit, on_progress=None):
+            raise RuntimeError("offline")
+
+        monkeypatch.setattr(data_mod, "sync_chat_and_resolve", boom)
+        result = runner.invoke(cli, ["export", "TestGroup"])
+        assert result.exit_code == 0
+        assert "exporting local cache" in result.output
+        assert "Alice:" in result.output
+
+    def test_export_stdout_preserves_media_brackets(self, runner, tmp_path, monkeypatch):
+        import tg_cli.db as db_mod
+
+        db_path = tmp_path / "test.db"
+        with MessageDB(db_path=db_path) as db:
+            db.upsert_chat(chat_id=123, chat_name="BG OT", username="BGOT1110", chat_type="user")
+            db.insert_message(
+                chat_id=123,
+                chat_name="BG OT",
+                msg_id=1,
+                sender_id=123,
+                sender_name="BG OT",
+                content="[photo]",
+                timestamp=datetime(2026, 12, 22, 3, 28, 7, tzinfo=timezone.utc),
+            )
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
+        result = runner.invoke(cli, ["export", "@BGOT1110", "--offline"])
+        assert result.exit_code == 0
+        assert "[2026-12-22T03:28:07] BG OT: [photo]" in result.output
 
 
 class TestHelp:
@@ -634,14 +710,22 @@ class TestSend:
 
 
 class TestChats:
-    def test_chats_rich(self, runner, monkeypatch):
-
+    def test_chats_rich(self, runner, tmp_path, monkeypatch):
         import tg_cli.cli.tg as tg_mod
+        import tg_cli.db as db_mod
+
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: tmp_path / "test.db")
 
         async def fake_list_chats(client, chat_type=None):
             return [
-                {"id": 100, "name": "Alice", "type": "user", "unread": 3},
-                {"id": 200, "name": "Dev Group", "type": "group", "unread": 0},
+                {
+                    "id": 100,
+                    "name": "Alice",
+                    "username": "alice_u",
+                    "type": "user",
+                    "unread": 3,
+                },
+                {"id": 200, "name": "Dev Group", "username": "", "type": "group", "unread": 0},
             ]
 
         @asynccontextmanager
@@ -653,14 +737,20 @@ class TestChats:
         result = runner.invoke(cli, ["chats"])
         assert result.exit_code == 0
         assert "Alice" in result.output
+        assert "@alice_u" in result.output
         assert "Dev Group" in result.output
         assert "Total: 2 chats" in result.output
 
-    def test_chats_yaml(self, runner, monkeypatch):
+    def test_chats_yaml(self, runner, tmp_path, monkeypatch):
         import tg_cli.cli.tg as tg_mod
+        import tg_cli.db as db_mod
+
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: tmp_path / "test.db")
 
         async def fake_list_chats(client, chat_type=None):
-            return [{"id": 100, "name": "Alice", "type": "user", "unread": 0}]
+            return [
+                {"id": 100, "name": "Alice", "username": "alice_u", "type": "user", "unread": 0}
+            ]
 
         @asynccontextmanager
         async def fake_connect():
@@ -673,13 +763,17 @@ class TestChats:
         data = yaml.safe_load(result.output)
         assert data["ok"] is True
         assert data["data"][0]["name"] == "Alice"
+        assert data["data"][0]["username"] == "alice_u"
 
-    def test_chats_with_type_filter(self, runner, monkeypatch):
+    def test_chats_with_type_filter(self, runner, tmp_path, monkeypatch):
         import tg_cli.cli.tg as tg_mod
+        import tg_cli.db as db_mod
+
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: tmp_path / "test.db")
 
         async def fake_list_chats(client, chat_type=None):
             assert chat_type == "channel"
-            return [{"id": 300, "name": "News", "type": "channel", "unread": 5}]
+            return [{"id": 300, "name": "News", "username": "news", "type": "channel", "unread": 5}]
 
         @asynccontextmanager
         async def fake_connect():

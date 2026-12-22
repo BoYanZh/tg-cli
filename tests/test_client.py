@@ -151,3 +151,116 @@ async def test_connect_uses_default_credentials_when_env_unset(monkeypatch):
     assert api_hash is not None
     assert isinstance(api_id, int)
     assert len(api_hash) > 0
+
+
+@pytest.mark.asyncio
+async def test_fetch_history_upserts_username_and_media_placeholder(db):
+    from telethon.tl.types import MessageMediaPhoto, User
+
+    user = User(id=555, first_name="BoYan", last_name="Zh", username="BoYanZh")
+
+    @dataclass
+    class MediaMsg:
+        id: int
+        sender_id: int
+        text: str | None
+        date: datetime
+        media: object
+        message: str | None = None
+        _sender: object = None
+
+    class MediaClient(FakeClient):
+        async def get_entity(self, chat):
+            if chat in ("@BoYanZh", "BoYanZh", 555, user):
+                return user
+            raise ValueError(f"unknown chat: {chat}")
+
+        async def iter_messages(self, entity, limit: int, min_id: int = 0):
+            msgs = [
+                MediaMsg(
+                    id=10,
+                    sender_id=555,
+                    text=None,
+                    media=MessageMediaPhoto(),
+                    date=datetime.now(timezone.utc),
+                    _sender=user,
+                ),
+                FakeMessage(
+                    id=11,
+                    sender_id=555,
+                    text="hi",
+                    date=datetime.now(timezone.utc),
+                    _sender=user,
+                ),
+            ]
+            for msg in msgs:
+                if msg.id > min_id:
+                    yield msg
+
+    inserted = await fetch_history(MediaClient([], {}), "@BoYanZh", db=db, limit=10)
+    assert inserted == 2
+    assert db.resolve_chat_id("@BoYanZh") == 555
+    assert db.resolve_chat_id("BoYanZh") == 555
+    chats = db.get_chats()
+    assert chats[0]["chat_name"] == "BoYan Zh"
+    assert chats[0]["username"] == "BoYanZh"
+    assert chats[0]["chat_type"] == "user"
+    msgs = db.get_recent(chat_id=555, hours=None, limit=10)
+    assert [m["content"] for m in msgs] == ["[photo]", "hi"]
+
+
+@pytest.mark.asyncio
+async def test_sync_chat_and_resolve_uses_existing_last_msg_id_for_username(db, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from telethon.tl.types import User
+
+    import tg_cli.cli._sync as sync_mod
+
+    user = User(id=8328979759, first_name="BG", last_name="OT", username="BGOT1110")
+    db.insert_message(
+        chat_id=8328979759,
+        chat_name="BG",
+        msg_id=501916,
+        sender_id=8328979759,
+        sender_name="BG OT",
+        content="old msg",
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    seen_min_ids: list[int] = []
+
+    class UsernameClient:
+        async def get_entity(self, chat):
+            assert chat == "@BGOT1110"
+            return user
+
+        async def iter_messages(self, entity, limit: int, min_id: int = 0):
+            seen_min_ids.append(min_id)
+            yield FakeMessage(
+                id=501917,
+                sender_id=8328979759,
+                text="new msg",
+                date=datetime.now(timezone.utc),
+                _sender=user,
+            )
+
+    @asynccontextmanager
+    async def fake_connect():
+        yield UsernameClient()
+
+    monkeypatch.setattr(sync_mod, "connect", fake_connect)
+    monkeypatch.setattr(sync_mod, "MessageDB", lambda: db)
+
+    # Prevent sync_chat_and_resolve's `with MessageDB()` from closing the shared test fixture db
+    orig_close = db.close
+    db.close = lambda: None
+    try:
+        chat_id, inserted = await sync_mod.sync_chat_and_resolve("@BGOT1110", limit=5000)
+    finally:
+        db.close = orig_close
+
+    assert chat_id == 8328979759
+    assert inserted == 1
+    assert seen_min_ids == [501916]
+    assert db.resolve_chat_id("@BGOT1110") == 8328979759

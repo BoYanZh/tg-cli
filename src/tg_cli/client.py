@@ -11,7 +11,24 @@ from datetime import datetime, timezone
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
-from telethon.tl.types import Channel, Chat, User
+from telethon.tl.types import (
+    Channel,
+    Chat,
+    DocumentAttributeAnimated,
+    DocumentAttributeAudio,
+    DocumentAttributeFilename,
+    DocumentAttributeSticker,
+    DocumentAttributeVideo,
+    MessageMediaContact,
+    MessageMediaDocument,
+    MessageMediaGeo,
+    MessageMediaGeoLive,
+    MessageMediaPhoto,
+    MessageMediaPoll,
+    MessageMediaVenue,
+    MessageMediaWebPage,
+    User,
+)
 
 from .config import (
     get_api_hash,
@@ -20,7 +37,7 @@ from .config import (
     is_default_api_id,
 )
 from .console import console
-from .db import MessageDB
+from .db import MessageDB, _canonical_chat_id
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +60,79 @@ def _get_sender_name(sender: User | Channel | Chat | None) -> str | None:
         name = " ".join(p for p in parts if p)
         return name or sender.username or str(sender.id)
     return getattr(sender, "title", None) or str(sender.id)
+
+
+def _get_chat_name(entity: object, fallback: str = "") -> str:
+    """Resolve a consistent display name for a chat/user/channel entity."""
+    if isinstance(entity, User):
+        parts = [entity.first_name or "", entity.last_name or ""]
+        name = " ".join(p for p in parts if p)
+        return name or entity.username or fallback or str(entity.id)
+    title = getattr(entity, "title", None)
+    if title:
+        return title
+    first = getattr(entity, "first_name", None) or ""
+    last = getattr(entity, "last_name", None) or ""
+    full = " ".join(p for p in [first, last] if p)
+    return full or getattr(entity, "username", None) or fallback or str(getattr(entity, "id", ""))
+
+
+def _get_chat_type(entity: object) -> str:
+    if isinstance(entity, User):
+        return "user"
+    if isinstance(entity, Chat):
+        return "group"
+    if isinstance(entity, Channel):
+        return "channel" if entity.broadcast else "supergroup"
+    return "unknown"
+
+
+def _get_chat_username(entity: object) -> str | None:
+    username = getattr(entity, "username", None)
+    return username.strip().lstrip("@") if isinstance(username, str) and username.strip() else None
+
+
+def _describe_media(media: object) -> str:
+    """Return a concise placeholder label for non-text Telegram media."""
+    if isinstance(media, MessageMediaPhoto):
+        return "[photo]"
+    if isinstance(media, MessageMediaDocument):
+        doc = getattr(media, "document", None)
+        attrs = getattr(doc, "attributes", None) or []
+        filename = None
+        for attr in attrs:
+            if isinstance(attr, DocumentAttributeSticker):
+                alt = getattr(attr, "alt", "") or ""
+                return f"[sticker {alt}]".strip() if alt else "[sticker]"
+            if isinstance(attr, DocumentAttributeAnimated):
+                return "[gif]"
+            if isinstance(attr, DocumentAttributeVideo):
+                return "[video]"
+            if isinstance(attr, DocumentAttributeAudio):
+                return "[voice]" if getattr(attr, "voice", False) else "[audio]"
+            if isinstance(attr, DocumentAttributeFilename):
+                filename = getattr(attr, "file_name", None)
+        return f"[file: {filename}]" if filename else "[document]"
+    if isinstance(media, (MessageMediaGeo, MessageMediaGeoLive, MessageMediaVenue)):
+        return "[location]"
+    if isinstance(media, MessageMediaContact):
+        return "[contact]"
+    if isinstance(media, MessageMediaPoll):
+        return "[poll]"
+    if isinstance(media, MessageMediaWebPage):
+        return "[webpage]"
+    return f"[media: {type(media).__name__}]"
+
+
+def _extract_message_content(msg: object) -> str:
+    """Extract message text or a concise placeholder when a message only carries media."""
+    text = getattr(msg, "text", None) or getattr(msg, "message", None) or ""
+    if text:
+        return text
+    media = getattr(msg, "media", None)
+    if media is not None:
+        return _describe_media(media)
+    return ""
 
 
 _default_api_warned = False
@@ -88,13 +178,7 @@ async def list_chats(
     results = []
     async for dialog in client.iter_dialogs():
         entity = dialog.entity
-        t = "unknown"
-        if isinstance(entity, User):
-            t = "user"
-        elif isinstance(entity, Chat):
-            t = "group"
-        elif isinstance(entity, Channel):
-            t = "channel" if entity.broadcast else "supergroup"
+        t = _get_chat_type(entity)
 
         if chat_type and t != chat_type:
             continue
@@ -103,6 +187,7 @@ async def list_chats(
             {
                 "id": dialog.id,
                 "name": dialog.name,
+                "username": _get_chat_username(entity) or "",
                 "type": t,
                 "unread": dialog.unread_count,
             }
@@ -172,11 +257,19 @@ async def fetch_history(
         db = MessageDB()
 
     try:
-        entity = await client.get_entity(chat)
-        chat_name = (
-            getattr(entity, "title", None) or getattr(entity, "first_name", None) or str(chat)
+        entity = (
+            chat if isinstance(chat, (User, Chat, Channel)) else await client.get_entity(chat)
         )
-        chat_id = entity.id
+        chat_name = _get_chat_name(entity, fallback=str(chat))
+        chat_id = _canonical_chat_id(entity.id)
+        chat_username = _get_chat_username(entity)
+        chat_type = _get_chat_type(entity)
+        db.upsert_chat(
+            chat_id=chat_id,
+            chat_name=chat_name,
+            username=chat_username,
+            chat_type=chat_type,
+        )
 
         # Lazy sender name resolution — avoids risky iter_participants API
         sender_cache: dict[int, str] = {}
@@ -186,7 +279,12 @@ async def fetch_history(
         BATCH_SIZE = 200
 
         async for msg in client.iter_messages(entity, limit=limit, min_id=min_id):
-            if msg.text is None and msg.message is None:
+            content = _extract_message_content(msg)
+            if (
+                not content
+                and getattr(msg, "text", None) is None
+                and getattr(msg, "message", None) is None
+            ):
                 continue
 
             # Extract sender name from Telethon's cached _sender (zero API calls)
@@ -202,7 +300,6 @@ async def fetch_history(
                     if sender_name:
                         sender_cache[msg.sender_id] = sender_name
 
-            content = msg.text or msg.message or ""
             ts = msg.date
             if ts and ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
@@ -278,9 +375,10 @@ async def sync_all(
     total = len(items)
 
     for idx, (chat_id, (entity, dialog_name)) in enumerate(items):
-        chat_info = stored_chats.get(chat_id, {})
-        chat_name = chat_info.get("chat_name") or dialog_name or str(chat_id)
-        last_id = db.get_last_msg_id(chat_id) or 0
+        canonical_id = _canonical_chat_id(chat_id)
+        chat_info = stored_chats.get(canonical_id, {})
+        chat_name = _get_chat_name(entity, fallback=chat_info.get("chat_name") or dialog_name)
+        last_id = db.get_last_msg_id(canonical_id) or 0
 
         # Progressive sync: use lower limit for first-time chat sync
         effective_limit = limit_per_chat
@@ -338,18 +436,23 @@ async def listen(
             chat = await event.get_chat()
             sender = await event.get_sender()
 
-            chat_name = (
-                getattr(chat, "title", None) or getattr(chat, "first_name", None) or "Unknown"
+            chat_name = _get_chat_name(chat, fallback="Unknown")
+            chat_id = _canonical_chat_id(chat.id)
+            db.upsert_chat(
+                chat_id=chat_id,
+                chat_name=chat_name,
+                username=_get_chat_username(chat),
+                chat_type=_get_chat_type(chat),
             )
             sender_name = _get_sender_name(sender)
-            content = msg.text or msg.message or ""
+            content = _extract_message_content(msg)
 
             ts = msg.date
             if ts and ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
 
             db.insert_message(
-                chat_id=chat.id,
+                chat_id=chat_id,
                 chat_name=chat_name,
                 msg_id=msg.id,
                 sender_id=msg.sender_id,
