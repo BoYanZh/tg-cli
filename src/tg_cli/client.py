@@ -7,7 +7,8 @@ import logging
 import random
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
@@ -187,6 +188,16 @@ def _describe_media(media: object) -> str:
     if media_type == "webpage":
         return "[webpage]"
     return f"[media: {media_type}]"
+
+
+def _extract_reply_to_msg_id(msg: object) -> int | None:
+    """Extract the replied-to message ID if present."""
+    reply_to = getattr(msg, "reply_to", None)
+    reply_id = getattr(reply_to, "reply_to_msg_id", None)
+    if isinstance(reply_id, int):
+        return reply_id
+    fallback = getattr(msg, "reply_to_msg_id", None)
+    return fallback if isinstance(fallback, int) else None
 
 
 def _extract_message_content(msg: object) -> str:
@@ -370,6 +381,7 @@ async def fetch_history(
                 ts = ts.replace(tzinfo=timezone.utc)
 
             media_meta = _extract_media_metadata(getattr(msg, "media", None))
+            reply_to_msg_id = _extract_reply_to_msg_id(msg)
             batch.append(
                 dict(
                     chat_id=chat_id,
@@ -379,6 +391,7 @@ async def fetch_history(
                     sender_name=sender_name,
                     content=content,
                     timestamp=ts or datetime.now(timezone.utc),
+                    reply_to_msg_id=reply_to_msg_id,
                     raw_json=media_meta,
                 )
             )
@@ -407,6 +420,24 @@ async def fetch_history(
             db.close()
 
 
+async def download_media(
+    client: TelegramClient,
+    chat: str | int,
+    msg_id: int,
+    output_path: str | Path | None = None,
+) -> Path | None:
+    """Download media attached to a specific message in CHAT."""
+    entity = await client.get_entity(chat)
+    msg = await client.get_messages(entity, ids=msg_id)
+    if msg is None or getattr(msg, "media", None) is None:
+        return None
+    target = str(output_path) if output_path is not None else "."
+    downloaded = await client.download_media(msg, file=target)
+    if not downloaded:
+        return None
+    return Path(downloaded)
+
+
 async def sync_all(
     client: TelegramClient,
     db: MessageDB,
@@ -414,25 +445,40 @@ async def sync_all(
     on_chat_done: Callable[[str, int, int], None] | None = None,
     delay: float = 1.0,
     max_chats: int | None = None,
+    active_days: int | None = None,
 ) -> dict[str, int]:
     """Sync all chats in the database using a single connection.
+
+    Skips dialogs whose latest message ID is already stored locally, avoiding
+    redundant API calls and sleeps.
 
     Args:
         on_chat_done: Callback(chat_name, new_count, total_in_chat)
         delay: Seconds to wait between each chat sync (with ±20% jitter).
             Set to 0 to disable. Helps avoid triggering Telegram rate limits.
         max_chats: Max number of chats to sync per run. None = no limit.
+        active_days: Only sync dialogs active within the last N days. None = all.
 
     Returns:
         dict mapping chat_name to new message count
     """
     results: dict[str, int] = {}
     stored_chats = {c["chat_id"]: c for c in db.get_chats()}
-    dialog_cache: dict[int, tuple[object, str]] = {}
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=active_days)
+        if active_days is not None
+        else None
+    )
+    dialog_cache: dict[int, tuple[object, str, int | None, datetime | None]] = {}
     try:
         async for dialog in client.iter_dialogs():
             entity = dialog.entity
-            dialog_cache[entity.id] = (entity, dialog.name)
+            top_msg = getattr(dialog, "message", None)
+            top_msg_id = getattr(top_msg, "id", None)
+            dialog_date = getattr(dialog, "date", None) or getattr(top_msg, "date", None)
+            if dialog_date is not None and dialog_date.tzinfo is None:
+                dialog_date = dialog_date.replace(tzinfo=timezone.utc)
+            dialog_cache[entity.id] = (entity, dialog.name, top_msg_id, dialog_date)
     except Exception as e:
         log.debug("Failed to build dialog cache: %s", e)
 
@@ -441,11 +487,29 @@ async def sync_all(
         items = items[:max_chats]
     total = len(items)
 
-    for idx, (chat_id, (entity, dialog_name)) in enumerate(items):
+    for idx, (chat_id, (entity, dialog_name, top_msg_id, dialog_date)) in enumerate(items):
         canonical_id = _canonical_chat_id(chat_id)
         chat_info = stored_chats.get(canonical_id, {})
         chat_name = _get_chat_name(entity, fallback=chat_info.get("chat_name") or dialog_name)
+        db.upsert_chat(
+            chat_id=canonical_id,
+            chat_name=chat_name,
+            username=_get_chat_username(entity),
+            chat_type=_get_chat_type(entity),
+        )
+
+        if cutoff is not None and dialog_date is not None and dialog_date < cutoff:
+            results[chat_name] = 0
+            if on_chat_done:
+                on_chat_done(chat_name, 0, chat_info.get("msg_count", 0))
+            continue
+
         last_id = db.get_last_msg_id(canonical_id) or 0
+        if last_id > 0 and isinstance(top_msg_id, int) and top_msg_id <= last_id:
+            results[chat_name] = 0
+            if on_chat_done:
+                on_chat_done(chat_name, 0, chat_info.get("msg_count", 0))
+            continue
 
         # Progressive sync: use lower limit for first-time chat sync
         effective_limit = limit_per_chat
@@ -514,6 +578,7 @@ async def listen(
             sender_name = _get_sender_name(sender)
             content = _extract_message_content(msg)
             media_meta = _extract_media_metadata(getattr(msg, "media", None))
+            reply_to_msg_id = _extract_reply_to_msg_id(msg)
 
             ts = msg.date
             if ts and ts.tzinfo is None:
@@ -527,6 +592,7 @@ async def listen(
                 sender_name=sender_name,
                 content=content,
                 timestamp=ts or datetime.now(timezone.utc),
+                reply_to_msg_id=reply_to_msg_id,
                 raw_json=media_meta,
             )
 

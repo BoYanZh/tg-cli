@@ -27,7 +27,10 @@ SQLite so humans and AI agents can query the same cache quickly with `--json` or
 - Sync Telegram dialogs into a local SQLite cache
 - Search by keyword or regex, with chat, sender, and time filters
 - Browse recent messages, today's messages, top senders, and timelines
-- Export messages as text, JSON, or YAML
+- Export messages as text, JSON, or YAML (auto-syncs by default; colorized in TTY, pipe-safe when redirected)
+- Download attached media with `tg download CHAT MSG_ID [-o PATH]`
+- Store `reply_to_msg_id` and structured media metadata (`raw_json`)
+- Skip unchanged dialogs during `tg refresh` / `tg sync-all` (plus `--active-days N`)
 - Keep a near-real-time cache with `tg listen --persist`
 - Prefer YAML for AI agents when a strict JSON parser is not required
 - Default to YAML automatically on non-TTY stdout; override with `OUTPUT=yaml|json|rich|auto`
@@ -106,7 +109,8 @@ Most query commands read from local SQLite, not directly from Telegram.
 ```bash
 # Sync
 tg status --yaml
-tg refresh
+# Refresh (skips unchanged dialogs automatically; optionally limit to recent activity)
+tg refresh --active-days 30
 tg sync-all --yaml
 tg sync "GroupName"
 
@@ -118,8 +122,13 @@ tg today --sync-first
 tg top --hours 24 --sync-first
 tg timeline --by hour --sync-first
 
-# Export
+# Export (accepts ID, @username, username, or display name; auto-syncs unless --offline)
+tg export @username -f json -o messages.json
 tg export "GroupName" -f yaml -o messages.yaml
+tg export @username --offline -n 50
+
+# Download media from a message
+tg download @username 12345 -o media.webm
 
 # Send
 tg send "GroupName" "Hello!"
@@ -319,7 +328,8 @@ tg listen --persist
 ```bash
 # 同步
 tg status --yaml
-tg refresh
+# Refresh (skips unchanged dialogs automatically; optionally limit to recent activity)
+tg refresh --active-days 30
 tg sync-all --yaml
 tg sync "群名"
 

@@ -1,6 +1,7 @@
 """Data commands — export, purge."""
 
 import asyncio
+import json
 import os
 import re
 import sys
@@ -37,15 +38,33 @@ def _sender_color(msg: dict) -> str:
     return _SENDER_COLORS[abs(int(key)) % len(_SENDER_COLORS)]
 
 
+def _expand_raw_json(msgs: list[dict]) -> list[dict]:
+    """Parse JSON-encoded raw_json strings into objects for structured export."""
+    expanded: list[dict] = []
+    for msg in msgs:
+        item = dict(msg)
+        raw = item.get("raw_json")
+        if isinstance(raw, str):
+            try:
+                item["raw_json"] = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        expanded.append(item)
+    return expanded
+
+
 def _format_export_line_rich(msg: dict) -> Text:
     """Format a single exported message with ANSI colors without Rich markup parsing."""
     ts = (msg.get("timestamp") or "")[:19]
     sender = msg.get("sender_name") or "Unknown"
+    reply_id = msg.get("reply_to_msg_id")
     text_value = msg.get("content") or ""
 
     line = Text()
     line.append(f"[{ts}] ", style="dim")
     line.append(sender, style=f"bold {_sender_color(msg)}")
+    if reply_id is not None:
+        line.append(f" (↩{reply_id})", style="dim")
     line.append(": ")
     if text_value and _MEDIA_PLACEHOLDER_RE.match(text_value):
         line.append(text_value, style="italic yellow")
@@ -136,14 +155,16 @@ def export(
         return
 
     if fmt in {"json", "yaml"}:
-        content = dump_structured(msgs, fmt=fmt)
+        content = dump_structured(_expand_raw_json(msgs), fmt=fmt)
     else:
         lines = []
         for msg in msgs:
             ts = (msg.get("timestamp") or "")[:19]
             sender = msg.get("sender_name") or "Unknown"
+            reply_id = msg.get("reply_to_msg_id")
+            reply_suffix = f" (↩{reply_id})" if reply_id is not None else ""
             text = msg.get("content") or ""
-            lines.append(f"[{ts}] {sender}: {text}")
+            lines.append(f"[{ts}] {sender}{reply_suffix}: {text}")
         content = "\n".join(lines)
 
     if output_file:

@@ -27,3 +27,5 @@ error:
 - query commands usually return lists or dicts inside `data`
 - `status` returns `data.authenticated` plus `data.user`
 - `whoami` returns `data.user`
+- `download` returns `data.downloaded`, `data.path`, `data.chat`, and `data.msg_id`
+- `tg export -f json|yaml` expands `raw_json` from a JSON string into an object when present, and preserves `reply_to_msg_id`

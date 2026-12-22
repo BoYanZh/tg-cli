@@ -57,8 +57,9 @@ tg whoami                         # Show current user info
 tg whoami --yaml                  # Preferred structured output for agents
 tg history CHAT -n 1000           # Fetch historical messages
 tg sync CHAT                      # Incremental sync (resolves @username/ID/name)
-tg sync-all                       # Low-level sync for all current dialogs
-tg refresh                        # Recommended daily refresh entrypoint
+tg sync-all --active-days 30     # Skip unchanged dialogs; optional activity cutoff
+tg refresh --active-days 30      # Recommended daily refresh entrypoint (skips unchanged)
+tg download CHAT MSG_ID -o out   # Download photo, sticker, voice, video, or file media
 tg listen                         # Real-time listener
 tg listen --persist               # Reconnect automatically for a near-live cache
 tg info CHAT                      # Chat details
@@ -85,14 +86,14 @@ tg timeline --by hour --live         # Activity bar chart
 ### Data Management
 
 ```bash
-tg export @username -f json -o out.json  # Auto-resolves & incrementally syncs, then exports
-tg export @username --hours 24           # Export last 24 hours (pipe-safe stdout)
+tg export @username -f json -o out.json  # Auto-resolves & incrementally syncs, then exports (expands raw_json)
+tg export @username --hours 24           # Export last 24 hours (colorized on TTY, pipe-safe when redirected)
 tg export @username -n 100 -f yaml       # Limit fetched/exported messages
 tg export @username --offline -f json    # Read local cache only (--no-sync alias)
 tg purge CHAT -y                         # Delete stored messages
 ```
 
-Non-text messages are stored as concise placeholders (`[photo]`, `[sticker]`, `[video]`, `[voice]`, `[audio]`, `[gif]`, `[file: ...]`).
+Non-text messages are stored as concise placeholders (`[photo]`, `[sticker 👋]`, `[video]`, `[voice]`, `[audio]`, `[gif]`, `[file: ...]`) with structured media metadata in `raw_json` (including `sticker_format: static|animated|video` and `sticker_alt`). Replies record `reply_to_msg_id`.
 
 ## Structured Output
 

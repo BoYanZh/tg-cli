@@ -228,8 +228,9 @@ class TestTodayHints:
         assert result.exit_code == 0
         assert "No messages today." in result.output
         assert "Latest local message is from" in result.output
-        assert "Run 'tg refresh'" in result.output
-        assert "refresh." in result.output
+        normalized = " ".join(result.output.split())
+        assert "Run 'tg refresh'" in normalized
+        assert "refresh." in normalized
 
     def test_today_shows_empty_db_hint(self, runner, tmp_path, monkeypatch):
         db_path = tmp_path / "test.db"
@@ -549,6 +550,37 @@ class TestExport:
         data = json.loads(result.output)
         assert data[0]["content"] == "[photo]"
         assert data[0]["chat_name"] == "BoYan Zh"
+
+    def test_export_json_expands_raw_json_and_includes_reply_id(
+        self, runner, tmp_path, monkeypatch
+    ):
+        import tg_cli.db as db_mod
+
+        db_path = tmp_path / "test.db"
+        with MessageDB(db_path=db_path) as db:
+            db.upsert_chat(chat_id=123, chat_name="BG OT", username="BGOT1110", chat_type="user")
+            db.insert_message(
+                chat_id=123,
+                chat_name="BG OT",
+                msg_id=2,
+                sender_id=123,
+                sender_name="BG OT",
+                content="[sticker 😺]",
+                timestamp=datetime(2026, 12, 22, 3, 28, 31, tzinfo=timezone.utc),
+                reply_to_msg_id=1,
+                raw_json={"media_type": "sticker", "sticker_alt": "😺", "sticker_format": "video"},
+            )
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
+        result = runner.invoke(cli, ["export", "@BGOT1110", "--offline", "-f", "json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data[0]["reply_to_msg_id"] == 1
+        assert isinstance(data[0]["raw_json"], dict)
+        assert data[0]["raw_json"]["sticker_format"] == "video"
+
+        text_result = runner.invoke(cli, ["export", "@BGOT1110", "--offline", "-f", "text"])
+        assert text_result.exit_code == 0
+        assert "(↩1)" in text_result.output
 
     def test_export_falls_back_to_cache_when_sync_fails(self, runner, populated_db, monkeypatch):
         db, db_path = populated_db
@@ -870,3 +902,66 @@ class TestInfo:
         result = runner.invoke(cli, ["info", "Missing"])
         assert result.exit_code == 0
         assert "Could not find chat" in result.output
+
+
+class TestDownload:
+    def test_download_yaml(self, runner, tmp_path, monkeypatch):
+        import tg_cli.cli.tg as tg_mod
+        import tg_cli.db as db_mod
+
+        db_path = tmp_path / "test.db"
+        with MessageDB(db_path=db_path) as db:
+            db.upsert_chat(chat_id=123, chat_name="BG OT", username="BGOT1110", chat_type="user")
+            db.insert_message(
+                chat_id=123,
+                chat_name="BG OT",
+                msg_id=501835,
+                sender_id=123,
+                sender_name="BG OT",
+                content="[sticker 😺]",
+                timestamp=datetime(2026, 12, 22, 3, 28, 31, tzinfo=timezone.utc),
+            )
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: db_path)
+
+        out_path = tmp_path / "sticker.webm"
+
+        async def fake_download_media(client, chat, msg_id, output_path=None):
+            assert chat == 123
+            assert msg_id == 501835
+            assert output_path == str(out_path)
+            return out_path
+
+        @asynccontextmanager
+        async def fake_connect():
+            yield object()
+
+        monkeypatch.setattr(tg_mod, "connect", fake_connect)
+        monkeypatch.setattr(tg_mod, "download_media", fake_download_media)
+        result = runner.invoke(
+            cli, ["download", "@BGOT1110", "501835", "-o", str(out_path), "--yaml"]
+        )
+        assert result.exit_code == 0
+        data = yaml.safe_load(result.output)["data"]
+        assert data["downloaded"] is True
+        assert data["path"] == str(out_path)
+
+    def test_download_missing_media_yaml(self, runner, tmp_path, monkeypatch):
+        import tg_cli.cli.tg as tg_mod
+        import tg_cli.db as db_mod
+
+        monkeypatch.setattr(db_mod, "get_db_path", lambda: tmp_path / "test.db")
+
+        async def fake_download_media(client, chat, msg_id, output_path=None):
+            return None
+
+        @asynccontextmanager
+        async def fake_connect():
+            yield object()
+
+        monkeypatch.setattr(tg_mod, "connect", fake_connect)
+        monkeypatch.setattr(tg_mod, "download_media", fake_download_media)
+        result = runner.invoke(cli, ["download", "@BGOT1110", "999", "--yaml"])
+        assert result.exit_code != 0
+        payload = yaml.safe_load(result.output)
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "media_not_found"

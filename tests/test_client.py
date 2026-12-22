@@ -317,3 +317,111 @@ def test_video_and_animated_stickers_prioritized_over_video():
     )
     assert _describe_media(animated_sticker) == "[sticker 👋]"
     assert _extract_media_metadata(animated_sticker)["sticker_format"] == "animated"
+
+
+@pytest.mark.asyncio
+async def test_sync_all_skips_unchanged_and_inactive_dialogs(db):
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc)
+
+    @dataclass
+    class SmartDialog:
+        entity: FakeEntity
+        name: str
+        message: object
+        date: datetime
+
+    db.insert_message(
+        chat_id=100,
+        chat_name="UpToDate",
+        msg_id=50,
+        sender_id=1,
+        sender_name="Alice",
+        content="latest",
+        timestamp=now,
+    )
+
+    dialogs = [
+        SmartDialog(
+            entity=FakeEntity(id=100, title="UpToDate"),
+            name="UpToDate",
+            message=FakeMessage(id=50, sender_id=1, text="latest", date=now),
+            date=now,
+        ),
+        SmartDialog(
+            entity=FakeEntity(id=200, title="OldGroup"),
+            name="OldGroup",
+            message=FakeMessage(id=5, sender_id=1, text="old", date=now - timedelta(days=90)),
+            date=now - timedelta(days=90),
+        ),
+        SmartDialog(
+            entity=FakeEntity(id=300, title="ActiveNew"),
+            name="ActiveNew",
+            message=FakeMessage(id=12, sender_id=2, text="fresh", date=now),
+            date=now,
+        ),
+    ]
+
+    fetched_ids: list[int] = []
+
+    class TrackingClient(FakeClient):
+        async def iter_messages(self, entity, limit: int, min_id: int = 0):
+            fetched_ids.append(entity.id)
+            async for msg in super().iter_messages(entity, limit=limit, min_id=min_id):
+                yield msg
+
+    client = TrackingClient(
+        dialogs=dialogs,
+        messages_by_chat={
+            100: [FakeMessage(id=50, sender_id=1, text="latest", date=now)],
+            200: [FakeMessage(id=5, sender_id=1, text="old", date=now - timedelta(days=90))],
+            300: [FakeMessage(id=12, sender_id=2, text="fresh", date=now)],
+        },
+    )
+
+    results = await sync_all(client, db, limit_per_chat=10, delay=0, active_days=30)
+    assert fetched_ids == [300]
+    assert results == {"UpToDate": 0, "OldGroup": 0, "ActiveNew": 1}
+
+
+@pytest.mark.asyncio
+async def test_fetch_history_stores_reply_to_msg_id(db):
+    from types import SimpleNamespace
+
+    entity = FakeEntity(id=400, title="ReplyGroup")
+    msg = FakeMessage(id=2, sender_id=1, text="replying", date=datetime.now(timezone.utc))
+    msg.reply_to = SimpleNamespace(reply_to_msg_id=1)
+
+    client = FakeClient(
+        dialogs=[FakeDialog(entity=entity, name="ReplyGroup")],
+        messages_by_chat={400: [msg]},
+    )
+
+    inserted = await fetch_history(client, 400, db=db, limit=10)
+    assert inserted == 1
+    rows = db.get_recent(chat_id=400, hours=None, limit=10)
+    assert rows[0]["reply_to_msg_id"] == 1
+
+
+@pytest.mark.asyncio
+async def test_download_media_returns_path_or_none(tmp_path):
+    from tg_cli.client import download_media
+
+    out = tmp_path / "out.bin"
+
+    class DLClient:
+        async def get_entity(self, chat):
+            return FakeEntity(id=1, title="Chat")
+
+        async def get_messages(self, entity, ids):
+            if ids == 1:
+                return type("M", (), {"media": object()})()
+            return type("M", (), {"media": None})()
+
+        async def download_media(self, msg, file):
+            assert file == str(out)
+            return str(out)
+
+    assert await download_media(DLClient(), 1, 1, output_path=out) == out
+    assert await download_media(DLClient(), 1, 2, output_path=out) is None
