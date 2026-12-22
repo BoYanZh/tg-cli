@@ -2,7 +2,7 @@
 name: tg-cli
 description: CLI skill for Telegram to sync chats, search messages, filter keywords, and monitor groups from the terminal
 author: jackwener
-version: "0.5.4"
+version: "0.6.0"
 tags:
   - telegram
   - tg
@@ -18,13 +18,12 @@ CLI tool for Telegram — sync chats, search messages, filter keywords, send mes
 ## Prerequisites
 
 ```bash
-# Install (requires Python 3.10+)
-uv tool install kabi-tg-cli
-# Or: pipx install kabi-tg-cli
+# Install from this fork (local editable or git)
+uv tool install --editable .
+# Or: uv tool install git+https://github.com/BoYanZh/tg-cli.git
 
-# Upgrade to latest (recommended to avoid API errors)
-uv tool upgrade kabi-tg-cli
-# Or: pipx upgrade kabi-tg-cli
+# Upstream install
+uv tool install kabi-tg-cli
 ```
 
 ## Authentication
@@ -40,19 +39,24 @@ export TG_API_ID=123456
 export TG_API_HASH=your_telegram_app_hash
 ```
 
+## Chat Identifiers
+
+`CHAT` accepts a numeric ID, `@username`, `username`, or display name (exact or partial).
+In PowerShell, quote `@username` (e.g., `'@BGOT1110'`) so it is not parsed as splatting.
+
 ## Command Reference
 
 ### Telegram Operations
 
 ```bash
-tg chats                          # List joined chats
+tg chats                          # List joined chats (includes @username and caches metadata)
 tg chats --type group             # Filter by type
 tg status                         # Check auth/session status
 tg status --yaml                  # Structured auth status
 tg whoami                         # Show current user info
 tg whoami --yaml                  # Preferred structured output for agents
 tg history CHAT -n 1000           # Fetch historical messages
-tg sync CHAT                      # Incremental sync (only new)
+tg sync CHAT                      # Incremental sync (resolves @username/ID/name)
 tg sync-all                       # Low-level sync for all current dialogs
 tg refresh                        # Recommended daily refresh entrypoint
 tg listen                         # Real-time listener
@@ -67,24 +71,28 @@ tg send CHAT "Hello!"             # Send a message
 tg search "Rust"                     # Search stored messages
 tg search "Rust" -c "牛油果" --yaml  # Filter by chat + preferred YAML output
 tg search "Rust|Golang" --regex      # Regex search
-tg search "Rust" --sync-first --yaml # Refresh before querying
-tg recent --hours 24 -n 20 --yaml    # Browse latest messages
-tg recent --hours 24 --sync-first    # Refresh before browsing recent
+tg search "Rust" --live --yaml       # Sync from Telegram before querying (--sync-first alias)
+tg recent -c @username -n 30 --live --yaml  # Read latest messages from one chat
+tg recent --hours 24 -n 20 --yaml    # Browse latest stored messages
 tg filter "Rust,Golang,Java"         # Multi-keyword filter (today)
 tg filter "招聘,remote" --hours 48   # Filter last N hours
-tg today --sync-first                # Refresh before reading today's messages
-tg stats --sync-first                # Refresh before aggregate stats
-tg top -c "牛油果" --hours 24 --sync-first
-tg timeline --by hour --sync-first   # Activity bar chart
+tg today --live                      # Sync before reading today's messages
+tg stats --live                      # Sync before aggregate stats
+tg top -c "牛油果" --hours 24 --live
+tg timeline --by hour --live         # Activity bar chart
 ```
 
 ### Data Management
 
 ```bash
-tg export CHAT -f json -o out.json   # Export messages
-tg export CHAT --hours 24            # Export last 24 hours
-tg purge CHAT -y                     # Delete stored messages
+tg export @username -f json -o out.json  # Auto-resolves & incrementally syncs, then exports
+tg export @username --hours 24           # Export last 24 hours (pipe-safe stdout)
+tg export @username -n 100 -f yaml       # Limit fetched/exported messages
+tg export @username --offline -f json    # Read local cache only (--no-sync alias)
+tg purge CHAT -y                         # Delete stored messages
 ```
+
+Non-text messages are stored as concise placeholders (`[photo]`, `[sticker]`, `[video]`, `[voice]`, `[audio]`, `[gif]`, `[file: ...]`).
 
 ## Structured Output
 
@@ -105,20 +113,23 @@ All machine-readable output uses the envelope documented in [SCHEMA.md](./SCHEMA
 
 ## Refresh Model
 
-`tg-cli` is local-first. Query commands read from the local SQLite cache by default.
+`tg-cli` keeps a local SQLite cache for fast cross-chat queries and exports:
 
-- Use `tg refresh` as the normal entrypoint before analysis.
-- Use `--sync-first` when a single query should refresh before reading.
-- Use `tg listen --persist` if you want a near-real-time local cache.
+- `tg export CHAT` resolves and incrementally syncs that single chat automatically (pass `--offline` / `--no-sync` to skip Telegram).
+- Query commands read the local cache by default; add `--live` (alias for `--sync-first`) to sync before querying. Passing `-c CHAT` only syncs that chat.
+- Use `tg refresh` for full multi-chat cache refresh, or `tg listen --persist` for a near-real-time cache.
 - Keep `tg sync-all` for lower-level scripts or schedulers.
 
 ## Common Patterns for AI Agents
 
 ```bash
-# Quick daily workflow
-tg refresh --yaml                    # Refresh everything
-tg today --sync-first --yaml         # See today's messages
-tg filter "Rust,Golang" --hours 24 --sync-first --yaml
+# Single chat: read latest messages or export directly (no prior sync needed)
+tg recent -c @username --hours 24 -n 50 --live --yaml
+tg export @username -f json -o chat.json
+
+# Cross-chat daily workflow
+tg today --live --yaml
+tg filter "Rust,Golang" --hours 24 --live --yaml
 
 # Search and export for analysis
 tg search "招聘" -n 100 --yaml > jobs.yaml
@@ -140,7 +151,8 @@ tg -v stats          # See SQL queries and timing
 
 - Commands exit with code 0 on success, non-zero on failure
 - Error messages are prefixed with ✗ or shown in red
-- Chat names are fuzzy-matched (partial name works)
+- Chat identifiers match numeric ID, `@username`/`username`, exact name, or partial name/username
+- `tg export` falls back to local cache with a warning if syncing fails and the chat is already cached
 - `refresh` and `sync-all` gracefully skip chats that can't be found
 
 ## Scheduling
