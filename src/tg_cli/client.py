@@ -92,36 +92,101 @@ def _get_chat_username(entity: object) -> str | None:
     return username.strip().lstrip("@") if isinstance(username, str) and username.strip() else None
 
 
-def _describe_media(media: object) -> str:
-    """Return a concise placeholder label for non-text Telegram media."""
+def _extract_media_metadata(media: object) -> dict[str, object] | None:
+    """Extract concise structured metadata for non-text Telegram media."""
+    if media is None:
+        return None
     if isinstance(media, MessageMediaPhoto):
-        return "[photo]"
+        return {"media_type": "photo"}
     if isinstance(media, MessageMediaDocument):
         doc = getattr(media, "document", None)
         attrs = getattr(doc, "attributes", None) or []
+        mime_type = getattr(doc, "mime_type", None)
+
+        sticker_attr = None
+        animated = False
+        video = False
+        audio_attr = None
         filename = None
         for attr in attrs:
             if isinstance(attr, DocumentAttributeSticker):
-                alt = getattr(attr, "alt", "") or ""
-                return f"[sticker {alt}]".strip() if alt else "[sticker]"
-            if isinstance(attr, DocumentAttributeAnimated):
-                return "[gif]"
-            if isinstance(attr, DocumentAttributeVideo):
-                return "[video]"
-            if isinstance(attr, DocumentAttributeAudio):
-                return "[voice]" if getattr(attr, "voice", False) else "[audio]"
-            if isinstance(attr, DocumentAttributeFilename):
+                sticker_attr = attr
+            elif isinstance(attr, DocumentAttributeAnimated):
+                animated = True
+            elif isinstance(attr, DocumentAttributeVideo):
+                video = True
+            elif isinstance(attr, DocumentAttributeAudio):
+                audio_attr = attr
+            elif isinstance(attr, DocumentAttributeFilename):
                 filename = getattr(attr, "file_name", None)
-        return f"[file: {filename}]" if filename else "[document]"
+
+        if sticker_attr is not None:
+            meta: dict[str, object] = {"media_type": "sticker"}
+            alt = getattr(sticker_attr, "alt", "") or ""
+            if alt:
+                meta["sticker_alt"] = alt
+            if mime_type == "application/x-tgsticker" or (
+                filename and filename.lower().endswith(".tgs")
+            ):
+                meta["sticker_format"] = "animated"
+            elif video or mime_type == "video/webm" or (
+                filename and filename.lower().endswith(".webm")
+            ):
+                meta["sticker_format"] = "video"
+            else:
+                meta["sticker_format"] = "static"
+            stickerset = getattr(sticker_attr, "stickerset", None)
+            set_id = getattr(stickerset, "id", None)
+            if set_id is not None:
+                meta["sticker_set_id"] = str(set_id)
+            if filename:
+                meta["file_name"] = filename
+            if mime_type:
+                meta["mime_type"] = mime_type
+            return meta
+
+        if animated:
+            meta = {"media_type": "gif"}
+        elif audio_attr is not None:
+            meta = {"media_type": "voice" if getattr(audio_attr, "voice", False) else "audio"}
+        elif video:
+            meta = {"media_type": "video"}
+        else:
+            meta = {"media_type": "document"}
+        if filename:
+            meta["file_name"] = filename
+        if mime_type:
+            meta["mime_type"] = mime_type
+        return meta
+
     if isinstance(media, (MessageMediaGeo, MessageMediaGeoLive, MessageMediaVenue)):
-        return "[location]"
+        return {"media_type": "location"}
     if isinstance(media, MessageMediaContact):
-        return "[contact]"
+        return {"media_type": "contact"}
     if isinstance(media, MessageMediaPoll):
-        return "[poll]"
+        return {"media_type": "poll"}
     if isinstance(media, MessageMediaWebPage):
+        return {"media_type": "webpage"}
+    return {"media_type": type(media).__name__}
+
+
+def _describe_media(media: object) -> str:
+    """Return a concise placeholder label for non-text Telegram media."""
+    meta = _extract_media_metadata(media)
+    if not meta:
+        return ""
+    media_type = str(meta.get("media_type") or "")
+    if media_type == "sticker":
+        alt = str(meta.get("sticker_alt") or "")
+        return f"[sticker {alt}]".strip() if alt else "[sticker]"
+    if media_type == "document":
+        filename = meta.get("file_name")
+        return f"[file: {filename}]" if filename else "[document]"
+    if media_type in {"photo", "video", "voice", "audio", "gif", "location", "contact", "poll"}:
+        return f"[{media_type}]"
+    if media_type == "webpage":
         return "[webpage]"
-    return f"[media: {type(media).__name__}]"
+    return f"[media: {media_type}]"
 
 
 def _extract_message_content(msg: object) -> str:
@@ -304,6 +369,7 @@ async def fetch_history(
             if ts and ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
 
+            media_meta = _extract_media_metadata(getattr(msg, "media", None))
             batch.append(
                 dict(
                     chat_id=chat_id,
@@ -313,6 +379,7 @@ async def fetch_history(
                     sender_name=sender_name,
                     content=content,
                     timestamp=ts or datetime.now(timezone.utc),
+                    raw_json=media_meta,
                 )
             )
 
@@ -446,6 +513,7 @@ async def listen(
             )
             sender_name = _get_sender_name(sender)
             content = _extract_message_content(msg)
+            media_meta = _extract_media_metadata(getattr(msg, "media", None))
 
             ts = msg.date
             if ts and ts.tzinfo is None:
@@ -459,6 +527,7 @@ async def listen(
                 sender_name=sender_name,
                 content=content,
                 timestamp=ts or datetime.now(timezone.utc),
+                raw_json=media_meta,
             )
 
             time_str = ts.strftime("%H:%M:%S") if ts else "??:??:??"

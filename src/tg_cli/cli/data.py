@@ -1,14 +1,57 @@
 """Data commands — export, purge."""
 
 import asyncio
+import os
+import re
+import sys
 
 import click
+from rich.console import Console
+from rich.text import Text
 
 from ..console import console
 from ..db import MessageDB
 from ._chat import resolve_chat_id_or_print
 from ._output import default_structured_format, dump_structured, emit_error, error_payload
 from ._sync import sync_chat_and_resolve
+
+_SENDER_COLORS = (
+    "cyan",
+    "green",
+    "magenta",
+    "yellow",
+    "blue",
+    "bright_cyan",
+    "bright_green",
+)
+_MEDIA_PLACEHOLDER_RE = re.compile(
+    r"^\[(?:sticker(?:\s.*)?|photo|video|voice|audio|gif|document|file:\s.*|"
+    r"location|contact|poll|webpage|media:\s.*)\]$"
+)
+
+
+def _sender_color(msg: dict) -> str:
+    key = msg.get("sender_id")
+    if key is None:
+        key = sum(ord(ch) for ch in (msg.get("sender_name") or "Unknown"))
+    return _SENDER_COLORS[abs(int(key)) % len(_SENDER_COLORS)]
+
+
+def _format_export_line_rich(msg: dict) -> Text:
+    """Format a single exported message with ANSI colors without Rich markup parsing."""
+    ts = (msg.get("timestamp") or "")[:19]
+    sender = msg.get("sender_name") or "Unknown"
+    text_value = msg.get("content") or ""
+
+    line = Text()
+    line.append(f"[{ts}] ", style="dim")
+    line.append(sender, style=f"bold {_sender_color(msg)}")
+    line.append(": ")
+    if text_value and _MEDIA_PLACEHOLDER_RE.match(text_value):
+        line.append(text_value, style="italic yellow")
+    else:
+        line.append(text_value)
+    return line
 
 
 @click.group("data")
@@ -107,6 +150,10 @@ def export(
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(content)
         console.print(f"[green]✓[/green] Exported {len(msgs)} messages to {output_file}")
+    elif fmt == "text" and sys.stdout.isatty() and not os.getenv("NO_COLOR"):
+        stdout_console = Console(markup=False, soft_wrap=True)
+        for msg in msgs:
+            stdout_console.print(_format_export_line_rich(msg))
     else:
         click.echo(content)
 

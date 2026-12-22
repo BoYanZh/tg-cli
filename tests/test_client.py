@@ -264,3 +264,56 @@ async def test_sync_chat_and_resolve_uses_existing_last_msg_id_for_username(db, 
     assert inserted == 1
     assert seen_min_ids == [501916]
     assert db.resolve_chat_id("@BGOT1110") == 8328979759
+
+
+def test_video_and_animated_stickers_prioritized_over_video():
+    from types import SimpleNamespace
+
+    from telethon.tl.types import (
+        DocumentAttributeFilename,
+        DocumentAttributeSticker,
+        DocumentAttributeVideo,
+        InputStickerSetID,
+        MessageMediaDocument,
+    )
+
+    from tg_cli.client import _describe_media, _extract_media_metadata
+
+    video_sticker = MessageMediaDocument(
+        document=SimpleNamespace(
+            mime_type="video/webm",
+            attributes=[
+                DocumentAttributeVideo(duration=2, w=512, h=512),
+                DocumentAttributeSticker(
+                    alt="😺",
+                    stickerset=InputStickerSetID(id=12345, access_hash=67890),
+                ),
+                DocumentAttributeFilename(file_name="sticker.webm"),
+            ],
+        )
+    )
+    assert _describe_media(video_sticker) == "[sticker 😺]"
+    meta = _extract_media_metadata(video_sticker)
+    assert meta == {
+        "media_type": "sticker",
+        "sticker_alt": "😺",
+        "sticker_format": "video",
+        "sticker_set_id": "12345",
+        "file_name": "sticker.webm",
+        "mime_type": "video/webm",
+    }
+
+    animated_sticker = MessageMediaDocument(
+        document=SimpleNamespace(
+            mime_type="application/x-tgsticker",
+            attributes=[
+                DocumentAttributeSticker(
+                    alt="👋",
+                    stickerset=InputStickerSetID(id=999, access_hash=111),
+                ),
+                DocumentAttributeFilename(file_name="AnimatedSticker.tgs"),
+            ],
+        )
+    )
+    assert _describe_media(animated_sticker) == "[sticker 👋]"
+    assert _extract_media_metadata(animated_sticker)["sticker_format"] == "animated"

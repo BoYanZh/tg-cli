@@ -585,6 +585,33 @@ class TestExport:
         result = runner.invoke(cli, ["export", "@BGOT1110", "--offline"])
         assert result.exit_code == 0
         assert "[2026-12-22T03:28:07] BG OT: [photo]" in result.output
+        assert "\x1b[" not in result.output
+
+    def test_format_export_line_rich_styles_sender_and_media(self):
+        from tg_cli.cli.data import _format_export_line_rich
+
+        line_media = _format_export_line_rich(
+            {
+                "timestamp": "2026-12-22T03:28:31+00:00",
+                "sender_id": 1,
+                "sender_name": "BoYan Zh",
+                "content": "[sticker 😺]",
+            }
+        )
+        assert line_media.plain == "[2026-12-22T03:28:31] BoYan Zh: [sticker 😺]"
+        assert any(s.style == "dim" for s in line_media.spans)
+        assert any(s.style == "italic yellow" for s in line_media.spans)
+
+        line_text = _format_export_line_rich(
+            {
+                "timestamp": "2026-12-22T03:28:37+00:00",
+                "sender_id": 2,
+                "sender_name": "BG OT",
+                "content": "literal [brackets] preserved",
+            }
+        )
+        assert line_text.plain == "[2026-12-22T03:28:37] BG OT: literal [brackets] preserved"
+        assert not any(s.style == "italic yellow" for s in line_text.spans)
 
 
 class TestHelp:
