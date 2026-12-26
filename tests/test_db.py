@@ -77,6 +77,78 @@ class TestInsertMessage:
             rows = migrated.get_recent(chat_id=100, hours=None, limit=10)
             assert rows[0]["reply_to_msg_id"] == 1
 
+    def test_senders_table_unifies_renamed_contact_across_queries(self, db):
+        db.insert_message(
+            **make_msg(
+                chat_id=900,
+                chat_name="Old Remark",
+                msg_id=1,
+                sender_id=900,
+                sender_name="Old Remark",
+                content="hello old",
+                hours_ago=2,
+            )
+        )
+        db.insert_message(
+            **make_msg(
+                chat_id=900,
+                chat_name="New Remark",
+                msg_id=2,
+                sender_id=900,
+                sender_name="New Remark",
+                content="hello new",
+                hours_ago=1,
+            )
+        )
+        # Updating a user chat mirrors into senders and unifies all queries
+        db.upsert_chat(
+            chat_id=900,
+            chat_name="Latest Remark",
+            username="friend_u",
+            chat_type="user",
+        )
+
+        # Raw stored rows keep historical snapshots untouched
+        raw = db.conn.execute(
+            "SELECT sender_name FROM messages WHERE chat_id = 900 ORDER BY msg_id"
+        ).fetchall()
+        assert [r[0] for r in raw] == ["Old Remark", "New Remark"]
+
+        recent = db.get_recent(chat_id=900, hours=24, limit=10)
+        assert [m["sender_name"] for m in recent] == ["Latest Remark", "Latest Remark"]
+        assert [m["chat_name"] for m in recent] == ["Latest Remark", "Latest Remark"]
+
+        assert len(db.get_recent(chat_id=900, sender="Latest", hours=24, limit=10)) == 2
+        assert [m["sender_name"] for m in db.search("hello", chat_id=900)] == [
+            "Latest Remark",
+            "Latest Remark",
+        ]
+        assert [m["sender_name"] for m in db.search_regex(r"hello", chat_id=900)] == [
+            "Latest Remark",
+            "Latest Remark",
+        ]
+        assert [m["sender_name"] for m in db.get_today(chat_id=900)] == [
+            "Latest Remark",
+            "Latest Remark",
+        ]
+        assert db.top_senders(chat_id=900)[0]["sender_name"] == "Latest Remark"
+
+    def test_group_chat_upsert_does_not_overwrite_sender_name(self, db):
+        db.insert_message(
+            **make_msg(
+                chat_id=777,
+                chat_name="Group A",
+                msg_id=1,
+                sender_id=777,
+                sender_name="Alice",
+                content="msg",
+            )
+        )
+        db.upsert_chat(chat_id=777, chat_name="Group A Renamed", chat_type="group")
+        recent = db.get_recent(chat_id=777, hours=24, limit=10)
+        assert recent[0]["chat_name"] == "Group A Renamed"
+        assert recent[0]["sender_name"] == "Alice"
+
 
 # ─────────────────────── insert_batch ───────────────────────
 

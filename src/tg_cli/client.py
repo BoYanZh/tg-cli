@@ -349,6 +349,7 @@ async def fetch_history(
 
         # Lazy sender name resolution — avoids risky iter_participants API
         sender_cache: dict[int, str] = {}
+        sender_updates: dict[int, dict[str, object]] = {}
 
         batch: list[dict] = []
         inserted_count = 0
@@ -373,6 +374,13 @@ async def fetch_history(
                     cached = getattr(msg, "_sender", None) or getattr(msg, "sender", None)
                     if cached:
                         sender_name = _get_sender_name(cached)
+                        sender_username = _get_chat_username(cached)
+                        if sender_name or sender_username:
+                            sender_updates[msg.sender_id] = {
+                                "sender_id": msg.sender_id,
+                                "display_name": sender_name,
+                                "username": sender_username,
+                            }
                     if sender_name:
                         sender_cache[msg.sender_id] = sender_name
 
@@ -397,6 +405,9 @@ async def fetch_history(
             )
 
             if len(batch) >= BATCH_SIZE:
+                if sender_updates:
+                    db.upsert_senders_batch(list(sender_updates.values()))
+                    sender_updates.clear()
                 inserted_count += db.insert_batch(batch)
                 batch.clear()
                 if on_progress:
@@ -407,6 +418,9 @@ async def fetch_history(
                     await asyncio.sleep(batch_delay + jitter)
 
         # Flush remaining
+        if sender_updates:
+            db.upsert_senders_batch(list(sender_updates.values()))
+            sender_updates.clear()
         if batch:
             inserted_count += db.insert_batch(batch)
 
@@ -576,6 +590,12 @@ async def listen(
                 chat_type=_get_chat_type(chat),
             )
             sender_name = _get_sender_name(sender)
+            if msg.sender_id and sender is not None:
+                db.upsert_sender(
+                    sender_id=msg.sender_id,
+                    display_name=sender_name,
+                    username=_get_chat_username(sender),
+                )
             content = _extract_message_content(msg)
             media_meta = _extract_media_metadata(getattr(msg, "media", None))
             reply_to_msg_id = _extract_reply_to_msg_id(msg)

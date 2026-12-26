@@ -39,6 +39,15 @@ CREATE TABLE IF NOT EXISTS chats (
     updated_at    TEXT,
     UNIQUE(platform, chat_id)
 );
+
+CREATE TABLE IF NOT EXISTS senders (
+    platform      TEXT    NOT NULL DEFAULT 'telegram',
+    sender_id     INTEGER NOT NULL,
+    display_name  TEXT,
+    username      TEXT,
+    updated_at    TEXT,
+    UNIQUE(platform, sender_id)
+);
 """
 
 _CREATE_INDEX = """
@@ -46,7 +55,23 @@ CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_content ON messages(content);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_name);
 CREATE INDEX IF NOT EXISTS idx_chats_username ON chats(username);
+CREATE INDEX IF NOT EXISTS idx_senders_username ON senders(username);
 """
+
+_MSG_SELECT = """SELECT m.id,
+       m.platform,
+       m.chat_id,
+       COALESCE(c.chat_name, m.chat_name) AS chat_name,
+       m.msg_id,
+       m.sender_id,
+       COALESCE(s.display_name, m.sender_name) AS sender_name,
+       m.content,
+       m.timestamp,
+       m.reply_to_msg_id,
+       m.raw_json
+FROM messages m
+LEFT JOIN chats c ON c.platform = m.platform AND c.chat_id = m.chat_id
+LEFT JOIN senders s ON s.platform = m.platform AND s.sender_id = m.sender_id"""
 
 
 def _normalize_username(username: str | None) -> str | None:
@@ -89,8 +114,20 @@ class MessageDB:
     def _migrate_schema(self) -> None:
         """Apply idempotent schema migrations for existing SQLite databases."""
         cols = {row[1] for row in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+        changed = False
         if "reply_to_msg_id" not in cols:
             self.conn.execute("ALTER TABLE messages ADD COLUMN reply_to_msg_id INTEGER")
+            changed = True
+        cursor = self.conn.execute(
+            """INSERT OR IGNORE INTO senders
+                   (platform, sender_id, display_name, username, updated_at)
+               SELECT platform, chat_id, chat_name, username, updated_at
+               FROM chats
+               WHERE chat_type = 'user' AND chat_name IS NOT NULL"""
+        )
+        if cursor.rowcount > 0:
+            changed = True
+        if changed:
             self.conn.commit()
 
     def __enter__(self):
@@ -122,6 +159,68 @@ class MessageDB:
                    chat_type = COALESCE(excluded.chat_type, chats.chat_type),
                    updated_at = excluded.updated_at""",
             (platform, canonical_id, chat_name, norm_username, chat_type, updated_at),
+        )
+        if chat_type == "user" and (chat_name or norm_username):
+            self.conn.execute(
+                """INSERT INTO senders (platform, sender_id, display_name, username, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(platform, sender_id) DO UPDATE SET
+                       display_name = COALESCE(excluded.display_name, senders.display_name),
+                       username = COALESCE(excluded.username, senders.username),
+                       updated_at = excluded.updated_at""",
+                (platform, canonical_id, chat_name, norm_username, updated_at),
+            )
+        self.conn.commit()
+
+    def upsert_sender(
+        self,
+        *,
+        platform: str = "telegram",
+        sender_id: int,
+        display_name: str | None = None,
+        username: str | None = None,
+    ) -> None:
+        """Insert or update the latest display name/username for a sender."""
+        norm_username = _normalize_username(username)
+        if not display_name and not norm_username:
+            return
+        updated_at = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """INSERT INTO senders (platform, sender_id, display_name, username, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(platform, sender_id) DO UPDATE SET
+                   display_name = COALESCE(excluded.display_name, senders.display_name),
+                   username = COALESCE(excluded.username, senders.username),
+                   updated_at = excluded.updated_at""",
+            (platform, sender_id, display_name, norm_username, updated_at),
+        )
+        self.conn.commit()
+
+    def upsert_senders_batch(
+        self,
+        senders: list[dict[str, Any]],
+        *,
+        platform: str = "telegram",
+    ) -> None:
+        """Batch insert or update latest sender display names/usernames."""
+        updated_at = datetime.now(timezone.utc).isoformat()
+        rows = []
+        for s in senders:
+            norm_username = _normalize_username(s.get("username"))
+            display_name = s.get("display_name")
+            if not display_name and not norm_username:
+                continue
+            rows.append((platform, s["sender_id"], display_name, norm_username, updated_at))
+        if not rows:
+            return
+        self.conn.executemany(
+            """INSERT INTO senders (platform, sender_id, display_name, username, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(platform, sender_id) DO UPDATE SET
+                   display_name = COALESCE(excluded.display_name, senders.display_name),
+                   username = COALESCE(excluded.username, senders.username),
+                   updated_at = excluded.updated_at""",
+            rows,
         )
         self.conn.commit()
 
@@ -327,19 +426,19 @@ class MessageDB:
         limit: int = 50,
     ) -> list[dict]:
         """Search messages by keyword."""
-        query = "SELECT * FROM messages WHERE content LIKE ?"
+        query = f"{_MSG_SELECT} WHERE m.content LIKE ?"
         params: list[Any] = [f"%{keyword}%"]
         if chat_id is not None:
-            query += " AND chat_id = ?"
+            query += " AND m.chat_id = ?"
             params.append(chat_id)
         if sender is not None:
-            query += " AND sender_name LIKE ?"
+            query += " AND COALESCE(s.display_name, m.sender_name) LIKE ?"
             params.append(f"%{sender}%")
         if hours is not None:
             cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-            query += " AND timestamp >= ?"
+            query += " AND m.timestamp >= ?"
             params.append(cutoff)
-        query += " ORDER BY timestamp DESC LIMIT ?"
+        query += " ORDER BY m.timestamp DESC LIMIT ?"
         params.append(limit)
         rows = self.conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
@@ -354,19 +453,19 @@ class MessageDB:
     ) -> list[dict]:
         """Search messages by regex pattern."""
         regex = re.compile(pattern, re.IGNORECASE)
-        query = "SELECT * FROM messages WHERE content IS NOT NULL"
+        query = f"{_MSG_SELECT} WHERE m.content IS NOT NULL"
         params: list[Any] = []
         if chat_id is not None:
-            query += " AND chat_id = ?"
+            query += " AND m.chat_id = ?"
             params.append(chat_id)
         if sender is not None:
-            query += " AND sender_name LIKE ?"
+            query += " AND COALESCE(s.display_name, m.sender_name) LIKE ?"
             params.append(f"%{sender}%")
         if hours is not None:
             cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-            query += " AND timestamp >= ?"
+            query += " AND m.timestamp >= ?"
             params.append(cutoff)
-        query += " ORDER BY timestamp DESC LIMIT ?"
+        query += " ORDER BY m.timestamp DESC LIMIT ?"
         params.append(limit * 10)
 
         rows = self.conn.execute(query, params).fetchall()
@@ -390,19 +489,19 @@ class MessageDB:
         """Get the latest messages, returned in chronological order."""
         if hours is not None:
             cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-            base_query = "SELECT * FROM messages WHERE timestamp >= ?"
+            base_query = f"{_MSG_SELECT} WHERE m.timestamp >= ?"
             params: list[Any] = [cutoff]
         else:
-            base_query = "SELECT * FROM messages WHERE 1=1"
+            base_query = f"{_MSG_SELECT} WHERE 1=1"
             params = []
         if chat_id is not None:
-            base_query += " AND chat_id = ?"
+            base_query += " AND m.chat_id = ?"
             params.append(chat_id)
         if sender is not None:
-            base_query += " AND sender_name LIKE ?"
+            base_query += " AND COALESCE(s.display_name, m.sender_name) LIKE ?"
             params.append(f"%{sender}%")
         query = (
-            f"SELECT * FROM ({base_query} ORDER BY timestamp DESC LIMIT ?) ORDER BY timestamp ASC"
+            f"SELECT * FROM ({base_query} ORDER BY m.timestamp DESC LIMIT ?) ORDER BY timestamp ASC"
         )
         rows = self.conn.execute(query, params + [limit]).fetchall()
         return [dict(r) for r in rows]
@@ -434,12 +533,12 @@ class MessageDB:
         )
         cutoff_utc = today_local.astimezone(timezone.utc).isoformat()
 
-        query = "SELECT * FROM messages WHERE timestamp >= ?"
+        query = f"{_MSG_SELECT} WHERE m.timestamp >= ?"
         params: list[Any] = [cutoff_utc]
         if chat_id is not None:
-            query += " AND chat_id = ?"
+            query += " AND m.chat_id = ?"
             params.append(chat_id)
-        query += " ORDER BY chat_name, timestamp ASC LIMIT ?"
+        query += " ORDER BY COALESCE(c.chat_name, m.chat_name), m.timestamp ASC LIMIT ?"
         params.append(limit)
         rows = self.conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
@@ -500,22 +599,27 @@ class MessageDB:
         limit: int = 20,
     ) -> list[dict]:
         """Get most active senders ranked by message count."""
-        conditions = ["(sender_id IS NOT NULL OR sender_name IS NOT NULL)"]
+        conditions = ["(m.sender_id IS NOT NULL OR m.sender_name IS NOT NULL)"]
         params: list[Any] = []
         if chat_id is not None:
-            conditions.append("chat_id = ?")
+            conditions.append("m.chat_id = ?")
             params.append(chat_id)
         if hours is not None:
             cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-            conditions.append("timestamp >= ?")
+            conditions.append("m.timestamp >= ?")
             params.append(cutoff)
 
         where = " AND ".join(conditions)
         rows = self.conn.execute(
-            f"""SELECT MAX(sender_name) as sender_name, sender_id, COUNT(*) as msg_count,
-                       MIN(timestamp) as first_msg, MAX(timestamp) as last_msg
-                FROM messages WHERE {where}
-                GROUP BY COALESCE(CAST(sender_id AS TEXT), 'name:' || COALESCE(sender_name, ''))
+            f"""SELECT COALESCE(MAX(s.display_name), MAX(m.sender_name)) AS sender_name,
+                       m.sender_id,
+                       COUNT(*) AS msg_count,
+                       MIN(m.timestamp) AS first_msg,
+                       MAX(m.timestamp) AS last_msg
+                FROM messages m
+                LEFT JOIN senders s ON s.platform = m.platform AND s.sender_id = m.sender_id
+                WHERE {where}
+                GROUP BY COALESCE(CAST(m.sender_id AS TEXT), 'name:' || COALESCE(m.sender_name, ''))
                 ORDER BY msg_count DESC
                 LIMIT ?""",
             params + [limit],
